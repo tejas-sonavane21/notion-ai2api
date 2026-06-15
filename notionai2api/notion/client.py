@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Generator, Iterable, List, Optional
 
 from ..auth.credentials import AccountCredential
 from ..config import get_settings
@@ -33,6 +33,7 @@ from ..models.registry import (
 )
 from ..notion import transport
 from ..translate.openai_to_notion import normalize_messages
+from . import stream_parser as _stream_parser
 from . import transcript as _transcript
 
 # Map the thread-type string returned by pick_surface back to the registry's
@@ -280,26 +281,9 @@ class NotionClient:
         self.cred = cred
         self.registry = registry
 
-    def complete(
-        self,
-        *,
-        model: str,
-        messages: List[Any],
-        use_read_only_mode: bool = True,
-        use_web_search: bool = False,
-        generate_title: bool = False,
-        delete_thread: bool = True,
-        surface_override: Optional[str] = None,
-        debug_raw: bool = False,
-        timeout: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """Run one non-streaming completion and return the aggregated answer.
-
-        Raises ModelNotFoundError / ModelNotUsableError (from the registry) and
-        NotionInferenceError on upstream failure.
-        """
-        settings = get_settings()
-        record: ModelRecord = self.registry.resolve(self.cred.space_id, model, self.cred)
+    def _resolve_surface(self, record: ModelRecord,
+                         surface_override: Optional[str]) -> str:
+        """pick_surface() + optional diagnostic --surface override validation."""
         surface = pick_surface(record)  # raises ModelNotUsableError if not callable
         if surface_override:
             want = surface_override.strip().lower()
@@ -318,6 +302,34 @@ class NotionClient:
             # DIAGNOSTIC OVERRIDE: force a specific surface to isolate whether a
             # 400 comes from that surface's request shape vs. anything else.
             surface = want
+        return surface
+
+    def start_inference(
+        self,
+        *,
+        model: str,
+        messages: List[Any],
+        use_read_only_mode: bool = True,
+        use_web_search: bool = False,
+        generate_title: bool = False,
+        surface_override: Optional[str] = None,
+        timeout: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Resolve + build + POST runInferenceTranscript (streaming); check status.
+
+        EAGER: the POST and the non-200 check both happen before this returns, so
+        a caller about to emit a streaming HTTP body still sees a
+        NotionInferenceError *first* (and can return a clean error status instead
+        of a half-open SSE stream).
+
+        Returns {resp, thread_id, surface, record} with an OPEN streaming
+        response. The caller MUST close `resp` and delete `thread_id` when done
+        (complete() and stream_events() do this in their finally blocks).
+        Raises ModelNotFoundError / ModelNotUsableError / NotionInferenceError.
+        """
+        settings = get_settings()
+        record: ModelRecord = self.registry.resolve(self.cred.space_id, model, self.cred)
+        surface = self._resolve_surface(record, surface_override)
 
         norm = normalize_messages(messages)
         thread_id = str(uuid.uuid4())
@@ -334,18 +346,52 @@ class NotionClient:
         url = transport.NOTION_API_BASE + "/runInferenceTranscript"
         resp = session.post(url, json=body, stream=True,
                             timeout=timeout or settings.request_timeout)
+        if resp.status_code != 200:
+            excerpt = _read_stream_excerpt(resp)
+            if not excerpt:
+                # Streamed error bodies are often empty (curl_cffi does not
+                # buffer them) -- re-issue the SAME request non-streamed purely
+                # to recover Notion's actual JSON error message.
+                excerpt = self._capture_error_body(url, body)
+            try:
+                resp.close()
+            except Exception:
+                pass
+            raise NotionInferenceError(
+                f"runInferenceTranscript HTTP {resp.status_code}",
+                status_code=resp.status_code, body_excerpt=excerpt)
+        return {"resp": resp, "thread_id": thread_id,
+                "surface": surface, "record": record}
+
+    def complete(
+        self,
+        *,
+        model: str,
+        messages: List[Any],
+        use_read_only_mode: bool = True,
+        use_web_search: bool = False,
+        generate_title: bool = False,
+        delete_thread: bool = True,
+        surface_override: Optional[str] = None,
+        debug_raw: bool = False,
+        timeout: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Run one non-streaming completion and return the aggregated answer.
+
+        Raises ModelNotFoundError / ModelNotUsableError (from the registry) and
+        NotionInferenceError on upstream failure.
+        """
+        info = self.start_inference(
+            model=model, messages=messages,
+            use_read_only_mode=use_read_only_mode, use_web_search=use_web_search,
+            generate_title=generate_title, surface_override=surface_override,
+            timeout=timeout,
+        )
+        resp = info["resp"]
+        record = info["record"]
+        surface = info["surface"]
+        thread_id = info["thread_id"]
         try:
-            if resp.status_code != 200:
-                excerpt = _read_stream_excerpt(resp)
-                if not excerpt:
-                    # Streamed error bodies are often empty (curl_cffi does not
-                    # buffer them) -- this is why the live probe printed 'HTTP
-                    # 400' with no body. Re-issue the SAME request non-streamed
-                    # purely to recover Notion's actual JSON error message.
-                    excerpt = self._capture_error_body(url, body)
-                raise NotionInferenceError(
-                    f"runInferenceTranscript HTTP {resp.status_code}",
-                    status_code=resp.status_code, body_excerpt=excerpt)
             raw_lines = [
                 (ln.decode("utf-8", "ignore") if isinstance(ln, bytes) else ln)
                 for ln in resp.iter_lines()
@@ -371,6 +417,44 @@ class NotionClient:
             "thread_deleted": deleted,
             **result,
         }
+
+    def stream_events(
+        self,
+        *,
+        model: str,
+        messages: List[Any],
+        use_read_only_mode: bool = True,
+        use_web_search: bool = False,
+        generate_title: bool = False,
+        delete_thread: bool = True,
+        surface_override: Optional[str] = None,
+        timeout: Optional[int] = None,
+    ) -> Generator[Dict[str, Any], None, None]:
+        """Stream normalized events (content / thinking / search / final_content).
+
+        Same request path as complete(), but yields parsed events live via
+        notion.stream_parser instead of aggregating. The thread is deleted when
+        the generator is exhausted or closed (stateless). The upstream POST is
+        eager (start_inference), so registry/inference errors raise on the first
+        iteration -- before any event is emitted.
+        """
+        info = self.start_inference(
+            model=model, messages=messages,
+            use_read_only_mode=use_read_only_mode, use_web_search=use_web_search,
+            generate_title=generate_title, surface_override=surface_override,
+            timeout=timeout,
+        )
+        resp = info["resp"]
+        thread_id = info["thread_id"]
+        try:
+            yield from _stream_parser.parse_stream(resp.iter_lines())
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if delete_thread:
+                self.delete_thread(thread_id)
 
     def _capture_error_body(self, url: str, body: Dict[str, Any]) -> str:
         """Non-streaming re-request of a failed call to recover the error body.

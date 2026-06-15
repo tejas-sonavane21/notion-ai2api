@@ -76,7 +76,11 @@ def test_build_transcript_workflow():
     user_blocks = [b for b in blocks if b["type"] == "user"]
     assert len(user_blocks) == 1
     folded = user_blocks[0]["value"][0][0]
-    assert "sys-A" in folded and "sys-B" in folded and "question one" in folded
+    # System messages are wrapped in an explicit instruction block, then two
+    # blank lines, then the user input (the persona-adherence boundary).
+    assert folded == (
+        "<SYSTEM INSTRUCTION>\nsys-A\nsys-B\n</SYSTEM INSTRUCTION>\n\n\nquestion one"
+    ), repr(folded)
     assert user_blocks[0]["userId"] == "user-abc"
     print("build_full_transcript (workflow) OK")
 

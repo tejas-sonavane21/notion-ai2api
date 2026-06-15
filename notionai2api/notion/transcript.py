@@ -142,6 +142,34 @@ def _assistant_reply_block(content):
     }
 
 
+def _compose_system_user(system_text: str, user_text: str) -> str:
+    """Fold system instruction(s) into a user turn with explicit delimiters.
+
+    Notion's workflow / markdown-chat surfaces have no native system role, so
+    system content must be folded into the user turn. We wrap the ENTIRE system
+    prompt in an explicit <SYSTEM INSTRUCTION> ... </SYSTEM INSTRUCTION> block,
+    then leave two blank lines before the actual user input. This gives the
+    model an unambiguous boundary between meta-instructions (persona, rules)
+    and the user's query -- which markedly improves persona adherence.
+
+        <SYSTEM INSTRUCTION>
+        {system prompt, verbatim}
+        </SYSTEM INSTRUCTION>
+
+
+        {user input}
+    """
+    system_text = (system_text or "").strip()
+    user_text = user_text or ""
+    if not system_text:
+        return user_text
+    block = f"<SYSTEM INSTRUCTION>\n{system_text}\n</SYSTEM INSTRUCTION>"
+    if not user_text:
+        return block
+    # Closing tag, then two blank lines, then the user input.
+    return f"{block}\n\n\n{user_text}"
+
+
 def build_full_transcript(
     cred: AccountCredential,
     messages: List[Dict[str, str]],
@@ -179,17 +207,17 @@ def build_full_transcript(
             pending_system += (content + "\n")
             continue
         if role == "user":
-            if pending_system:
-                content = pending_system + "\n" + content
-                pending_system = ""
+            content = _compose_system_user(pending_system, content)
+            pending_system = ""
             transcript.append(_user_block(content, cred.user_id, created_at=now))
             appended_user = True
         elif role == "assistant":
             transcript.append(_assistant_reply_block(content))
 
-    # System-only transcript -> emit the system text as the user turn.
+    # System-only transcript -> emit the wrapped system text as the user turn.
     if pending_system:
-        transcript.append(_user_block(pending_system.strip(), cred.user_id, created_at=now))
+        transcript.append(_user_block(
+            _compose_system_user(pending_system, ""), cred.user_id, created_at=now))
         appended_user = True
 
     if not appended_user:
