@@ -1,0 +1,8 @@
+# Tools-only dependencies (NOT needed to run the server).
+# Install alongside the runtime deps when you want the automated login helper:
+#   pip install -r requirements.txt -r tools/requirements-tools.txt
+#
+# websocket-client is used ONLY by tools/login.py's automated Chrome (CDP) path
+# to read the httpOnly token_v2 cookie. `python tools/login.py --manual` does not
+# need it. requests (used for account enumeration) is already in requirements.txt.
+websocket-client>=1.9.0
