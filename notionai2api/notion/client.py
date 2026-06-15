@@ -63,6 +63,7 @@ def build_inference_request(
     thread_id: str,
     create_thread: bool = True,
     generate_title: bool = False,
+    partial_transcript: bool = False,
     trace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Pure builder for the runInferenceTranscript body.
@@ -80,7 +81,7 @@ def build_inference_request(
         "generateTitle": generate_title,
         "saveAllThreadOperations": True,
         "setUnreadState": False,
-        "isPartialTranscript": False,
+        "isPartialTranscript": partial_transcript,
         "asPatchResponse": True,
         "transcript": transcript_blocks,
         "debugOverrides": {
@@ -273,6 +274,46 @@ def aggregate_final_text(lines: Iterable[Any]) -> Dict[str, Any]:
     }
 
 
+def resolve_thread_target(notion_thread: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Decide the thread identity for a request (PURE, offline-testable).
+
+    Stateless default -> a fresh thread id, created this call, full transcript.
+    Reconnect (client passed notion_thread.thread_id) -> reuse that id, do NOT
+    create it, and mark the transcript partial so Notion appends to the existing
+    server-side history instead of starting a new conversation.
+    """
+    reuse_id = ""
+    if isinstance(notion_thread, dict):
+        reuse_id = str(notion_thread.get("thread_id") or "").strip()
+    if reuse_id:
+        return {"thread_id": reuse_id, "create_thread": False,
+                "partial_transcript": True, "reused": True}
+    return {"thread_id": str(uuid.uuid4()), "create_thread": True,
+            "partial_transcript": False, "reused": False}
+
+
+def build_delete_thread_request(space_id: str, thread_id: str) -> Dict[str, Any]:
+    """Pure builder for the saveTransactions body that sets a thread alive=False."""
+    return {
+        "requestId": str(uuid.uuid4()),
+        "transactions": [
+            {
+                "id": str(uuid.uuid4()),
+                "spaceId": space_id,
+                "operations": [
+                    {
+                        "pointer": {"table": "thread", "id": thread_id,
+                                    "spaceId": space_id},
+                        "command": "update",
+                        "path": [],
+                        "args": {"alive": False},
+                    }
+                ],
+            }
+        ],
+    }
+
+
 # --------------------------------------------------------------------------
 # Network client.
 # --------------------------------------------------------------------------
@@ -312,6 +353,7 @@ class NotionClient:
         use_read_only_mode: bool = True,
         use_web_search: bool = False,
         generate_title: bool = False,
+        notion_thread: Optional[Dict[str, Any]] = None,
         surface_override: Optional[str] = None,
         timeout: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -332,14 +374,17 @@ class NotionClient:
         surface = self._resolve_surface(record, surface_override)
 
         norm = normalize_messages(messages)
-        thread_id = str(uuid.uuid4())
+        target = resolve_thread_target(notion_thread)
+        thread_id = target["thread_id"]
         blocks = _transcript.build_full_transcript(
             self.cred, norm, record.codename, surface,
             use_read_only_mode=use_read_only_mode, use_web_search=use_web_search,
         )
         body = build_inference_request(
             self.cred, blocks, surface,
-            thread_id=thread_id, create_thread=True, generate_title=generate_title,
+            thread_id=thread_id, create_thread=target["create_thread"],
+            partial_transcript=target["partial_transcript"],
+            generate_title=generate_title,
         )
 
         session = transport.build_session(self.cred, streaming=True)
@@ -361,7 +406,9 @@ class NotionClient:
                 f"runInferenceTranscript HTTP {resp.status_code}",
                 status_code=resp.status_code, body_excerpt=excerpt)
         return {"resp": resp, "thread_id": thread_id,
-                "surface": surface, "record": record}
+                "surface": surface, "record": record,
+                "reused": target["reused"],
+                "created_thread": target["create_thread"]}
 
     def complete(
         self,
@@ -372,6 +419,7 @@ class NotionClient:
         use_web_search: bool = False,
         generate_title: bool = False,
         delete_thread: bool = True,
+        notion_thread: Optional[Dict[str, Any]] = None,
         surface_override: Optional[str] = None,
         debug_raw: bool = False,
         timeout: Optional[int] = None,
@@ -384,8 +432,8 @@ class NotionClient:
         info = self.start_inference(
             model=model, messages=messages,
             use_read_only_mode=use_read_only_mode, use_web_search=use_web_search,
-            generate_title=generate_title, surface_override=surface_override,
-            timeout=timeout,
+            generate_title=generate_title, notion_thread=notion_thread,
+            surface_override=surface_override, timeout=timeout,
         )
         resp = info["resp"]
         record = info["record"]
@@ -427,6 +475,7 @@ class NotionClient:
         use_web_search: bool = False,
         generate_title: bool = False,
         delete_thread: bool = True,
+        notion_thread: Optional[Dict[str, Any]] = None,
         surface_override: Optional[str] = None,
         timeout: Optional[int] = None,
     ) -> Generator[Dict[str, Any], None, None]:
@@ -441,8 +490,8 @@ class NotionClient:
         info = self.start_inference(
             model=model, messages=messages,
             use_read_only_mode=use_read_only_mode, use_web_search=use_web_search,
-            generate_title=generate_title, surface_override=surface_override,
-            timeout=timeout,
+            generate_title=generate_title, notion_thread=notion_thread,
+            surface_override=surface_override, timeout=timeout,
         )
         resp = info["resp"]
         thread_id = info["thread_id"]
@@ -480,24 +529,7 @@ class NotionClient:
 
         Ported from notion2api delete_thread. Best-effort: never raises.
         """
-        body = {
-            "requestId": str(uuid.uuid4()),
-            "transactions": [
-                {
-                    "id": str(uuid.uuid4()),
-                    "spaceId": self.cred.space_id,
-                    "operations": [
-                        {
-                            "pointer": {"table": "thread", "id": thread_id,
-                                        "spaceId": self.cred.space_id},
-                            "command": "update",
-                            "path": [],
-                            "args": {"alive": False},
-                        }
-                    ],
-                }
-            ],
-        }
+        body = build_delete_thread_request(self.cred.space_id, thread_id)
         url = transport.NOTION_API_BASE + "/saveTransactions"
         try:
             session = transport.build_session(self.cred)

@@ -16,6 +16,9 @@ class ChatCompletionRequest(BaseModel):
     messages: List[ChatMessage]
     stream: bool = False
     temperature: Optional[float] = None
+    # Opt-in server-side history. When true, the proxy keeps the Notion thread
+    # alive and returns reconnect identifiers; the client owns persistence.
+    notion_history: bool = False
     # Opt-in stateful reconnect identifiers (client-owned). The proxy stores
     # NOTHING; if present, it reuses the referenced Notion thread.
     notion_thread: Optional[dict] = None

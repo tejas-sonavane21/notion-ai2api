@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any, Dict, Generator, List
 
 from fastapi import APIRouter, Depends, status
@@ -45,14 +46,44 @@ def _sse(obj: Dict[str, Any]) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
 
 
+def _is_reconnect(body: ChatCompletionRequest) -> bool:
+    """True when the client is reconnecting to an existing Notion thread."""
+    nt = body.notion_thread
+    return bool(isinstance(nt, dict) and str(nt.get("thread_id") or "").strip())
+
+
+def _reconnect_payload(thread_id: str, space_id: str) -> Dict[str, Any]:
+    """Identifiers the client passes back (as notion_thread) to keep chatting."""
+    return {"thread_id": thread_id, "space_id": space_id}
+
+
+def _reconnect_event(model: str, thread_id: str, space_id: str) -> Dict[str, Any]:
+    """Trailing, chunk-shaped SSE event carrying the reconnect identifiers.
+
+    choices is empty (like an OpenAI usage-only chunk) so stock SDKs ignore it,
+    while history-aware clients can read the extra `notion_thread` field.
+    """
+    return {
+        "id": _t.new_completion_id(),
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [],
+        "notion_thread": _reconnect_payload(thread_id, space_id),
+    }
+
+
 def _stream_response(
-    client: NotionClient, body: ChatCompletionRequest,
-    messages: List[Dict[str, Any]],
+    client: NotionClient, body: ChatCompletionRequest, info: Dict[str, Any],
+    *, keep_alive: bool, space_id: str,
 ) -> StreamingResponse:
-    """Build the SSE response. The eager start_inference() POST happens HERE so a
-    model/upstream error raises (and is caught by the caller) before we hand a
-    200 streaming body to Starlette."""
-    info = client.start_inference(model=body.model, messages=messages)
+    """Wrap an already-open upstream response as an OpenAI SSE stream.
+
+    The eager start_inference() POST has already run in the caller, so a
+    model/upstream error became a clean HTTP status before we got here. When the
+    client opted into history we keep the thread alive and append a final event
+    with the reconnect identifiers; otherwise the thread is deleted.
+    """
     resp = info["resp"]
     thread_id = info["thread_id"]
 
@@ -61,13 +92,16 @@ def _stream_response(
             events = _stream_parser.parse_stream(resp.iter_lines())
             for chunk in _t.stream_openai_chunks(events, model=body.model):
                 yield _sse(chunk)
+            if keep_alive:
+                yield _sse(_reconnect_event(body.model, thread_id, space_id))
             yield "data: [DONE]\n\n"
         finally:
             try:
                 resp.close()
             except Exception:
                 pass
-            client.delete_thread(thread_id)
+            if not keep_alive:
+                client.delete_thread(thread_id)
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -79,13 +113,16 @@ def chat_completions(
 ):
     client = NotionClient(credential)
     messages = _messages_as_dicts(body)
+    # Keep the Notion thread alive when the client opts into server-side history
+    # OR is reconnecting to an existing thread; otherwise stay stateless.
+    keep_alive = bool(body.notion_history) or _is_reconnect(body)
+    space_id = credential.space_id
     try:
-        if body.stream:
-            return _stream_response(client, body, messages)
-        # Non-streaming: drive the same event stream, then aggregate.
-        events = list(client.stream_events(model=body.model, messages=messages))
-        obj = _t.collect_completion(events, model=body.model)
-        return JSONResponse(obj)
+        # Eager upstream POST: registry/inference errors surface HERE (before any
+        # SSE body is committed) and map to a clean 4xx/502.
+        info = client.start_inference(
+            model=body.model, messages=messages, notion_thread=body.notion_thread,
+        )
     except ModelNotFoundError as exc:
         return _error_json(status.HTTP_404_NOT_FOUND, str(exc), "model_not_found")
     except ModelNotUsableError as exc:
@@ -97,3 +134,24 @@ def chat_completions(
         return _error_json(status.HTTP_502_BAD_GATEWAY, message, "upstream_error")
     except ValueError as exc:  # e.g. bad surface override
         return _error_json(status.HTTP_400_BAD_REQUEST, str(exc), "bad_request")
+
+    if body.stream:
+        return _stream_response(
+            client, body, info, keep_alive=keep_alive, space_id=space_id)
+
+    # Non-streaming: drain + parse the same upstream response, then aggregate.
+    resp = info["resp"]
+    thread_id = info["thread_id"]
+    try:
+        events = list(_stream_parser.parse_stream(resp.iter_lines()))
+        obj = _t.collect_completion(events, model=body.model)
+        if keep_alive:
+            obj["notion_thread"] = _reconnect_payload(thread_id, space_id)
+        return JSONResponse(obj)
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        if not keep_alive:
+            client.delete_thread(thread_id)

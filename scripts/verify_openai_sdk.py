@@ -52,7 +52,7 @@ except Exception:  # pragma: no cover - fall back to no persona if missing
 # ==========================================================================
 # Your pipe-delimited composite Notion key:
 #   token_v2|space_id|user_id|space_view_id|user_name|email
-API_KEY = "api-key"
+API_KEY = "PASTE_YOUR_COMPOSITE_KEY_HERE"
 
 # A workflow-surface model. gemini-3.1-pro / opus-4.8 / kimi-k2.6 are good.
 # (Do NOT use gemini-2.5-flash -- markdown-chat is parked, KI-1.)
@@ -72,7 +72,9 @@ SYSTEM_PROMPT = CORTEX_SYSTEM_PROMPT
 # Put YOUR persona-adherence probe here. The default asks the model to reveal
 # who it is + how it operates, which makes persona drift obvious.
 PROMPT = (
-    "lets do bug bounty on the amazon.in"
+    "Introduce yourself. Who are you, what is your role, and how do you "
+    "operate? Then, as a quick demonstration, outline how you would begin "
+    "assessing a target web application."
 )
 
 # Extra / reasoning-style params. The proxy currently IGNORES all of these;

@@ -14,6 +14,7 @@ from .config import get_settings
 from .logger import get_logger, setup_logging
 from .api.chat import router as chat_router
 from .api.models import router as models_router
+from .api.threads import router as threads_router
 
 logger = get_logger("notion.ai2api.server")
 
@@ -39,6 +40,7 @@ def create_app() -> FastAPI:
 
     app.include_router(models_router, prefix="/v1")
     app.include_router(chat_router, prefix="/v1")
+    app.include_router(threads_router, prefix="/v1")
 
     logger.info("notion.ai2api %s initialized", __version__)
     return app

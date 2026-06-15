@@ -162,7 +162,7 @@ chunks = list(t.stream_openai_chunks(ev, model="opus-4.8", completion_id="cid", 
 check("all chunks are chat.completion.chunk", all(c["object"] == "chat.completion.chunk" for c in chunks))
 check("first chunk advertises assistant role", chunks[0]["choices"][0]["delta"].get("role") == "assistant")
 check("reasoning_content streamed",
-      any(c["choices"][0]["delta"].get("reasoning_content") == "reasoning..." for c in chunks))
+      any((c["choices"][0]["delta"].get("reasoning_content") or "").strip() == "reasoning..." for c in chunks))
 check("final emitted as content (no content was streamed)",
       any(c["choices"][0]["delta"].get("content") == "Final answer." for c in chunks))
 check("last chunk has finish_reason stop", chunks[-1]["choices"][0]["finish_reason"] == "stop")
@@ -223,6 +223,37 @@ parsed = list(sp.parse_stream(lines))
 obj = t.collect_completion(parsed, model="opus-4.8")
 check("e2e content is the record-map answer", obj["choices"][0]["message"]["content"] == "The answer is 42.")
 check("e2e reasoning captured", obj["choices"][0]["message"].get("reasoning_content") == "Let me reason about this.")
+
+
+# --------------------------------------------------------------------------
+print("translate: reasoning de-duplication (overlapping thought-summary snapshots)")
+# Gemini-family models re-emit prior thought blocks verbatim; keep first only.
+dup_ev = [
+    {"type": "thinking", "text": "**A**\n\nbody a\n\n"},
+    {"type": "thinking", "text": "**B**\n\nbody b\n\n"},
+    {"type": "thinking", "text": "**A**\n\nbody a\n\n"},   # exact dupe -> dropped
+    {"type": "thinking", "text": "**C**\n\nbody c"},
+    {"type": "final_content", "text": "Answer."},
+]
+obj = t.collect_completion(list(dup_ev), model="m")
+reasoning = obj["choices"][0]["message"]["reasoning_content"]
+check("collect_completion drops duplicate reasoning blocks",
+      reasoning == "**A**\n\nbody a\n\n**B**\n\nbody b\n\n**C**\n\nbody c")
+check("collect_completion keeps each unique block exactly once",
+      reasoning.count("**A**") == 1 and reasoning.count("body a") == 1)
+
+chunks = list(t.stream_openai_chunks(list(dup_ev), model="m"))
+streamed_reasoning = "".join(
+    (c["choices"][0]["delta"].get("reasoning_content") or "") for c in chunks)
+check("stream drops duplicate reasoning blocks",
+      streamed_reasoning.count("**A**") == 1 and streamed_reasoning.count("body a") == 1)
+check("stream keeps all unique blocks",
+      all(b in streamed_reasoning for b in ("**A**", "**B**", "**C**", "body c")))
+reasoning_idx = next(i for i, c in enumerate(chunks)
+                     if c["choices"][0]["delta"].get("reasoning_content"))
+content_idx = next(i for i, c in enumerate(chunks)
+                   if c["choices"][0]["delta"].get("content"))
+check("reasoning streamed before answer", reasoning_idx < content_idx)
 
 
 print()
