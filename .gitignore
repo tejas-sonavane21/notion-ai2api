@@ -1,0 +1,50 @@
+# secrets / env  / credentials (HARD STOP — composite keys contain token_v2)
+.env
+.env.*
+accounts.json
+*.key
+secrets/
+!.env.example
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*$py.class
+*.so
+.venv/
+venv/
+.env/
+env/
+.pytest_cache/
+
+# logs / runtime
+logs/
+*.log
+response/
+debug_*.log
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# AI dev notes (never commit internal notes)
+AI-note/
+CLAUDE.md
+GEMINI.md
+CODEX.md
+ref/
+*.md.bak
+
+# isolation: never commit reference repos
+/external/
+
+# Temp/backup
+*.bak
+*.backup
+*.tmp
+*.old
+*.zip
+
