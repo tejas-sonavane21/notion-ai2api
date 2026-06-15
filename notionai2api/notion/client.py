@@ -1,12 +1,428 @@
-"""Notion AI client: thread lifecycle + inference streaming.
+"""Notion AI client: one-shot inference + thread lifecycle.
 
-Adapted from notion2api app/notion_client.py. Unlike the donor, our stateless
-default DELETES the thread after a non-stateful completion (the donor leaves it
-alive). Skeleton until Phase 3/4.
+Phase 3 scope:
+  * resolve a model via the registry and pick its surface (workflow / markdown-chat),
+  * build the runInferenceTranscript request body (pure builder, offline-testable),
+  * POST it via the curl_cffi transport (ndjson),
+  * aggregate the ndjson into a single final answer (MINIMAL here -- full
+    streaming/translation with thinking/content separation is Phase 4 in
+    notion/stream_parser.py),
+  * by default DELETE the thread afterwards. Stateless: the proxy stores nothing
+    and leaves nothing on the user's Notion home.
+
+This is the opposite of donor notion2api, which deliberately KEEPS threads alive
+to fake multi-turn memory. Our default is stateless; opt-in reuse is Phase 7.
+
+The request-body builder and the ndjson aggregator are pure functions (no
+network) so they can be unit-tested offline.
 """
 from __future__ import annotations
 
+import json
+import uuid
+from typing import Any, Dict, Iterable, List, Optional
 
+from ..auth.credentials import AccountCredential
+from ..config import get_settings
+from ..models.registry import (
+    ALL_SURFACES,
+    ModelNotUsableError,
+    ModelRecord,
+    pick_surface,
+    registry as _registry,
+)
+from ..notion import transport
+from ..translate.openai_to_notion import normalize_messages
+from . import transcript as _transcript
+
+# Map the thread-type string returned by pick_surface back to the registry's
+# surface key. Used to validate a forced --surface override (diagnostics only).
+_SURFACE_THREADTYPE_TO_KEY = {
+    "workflow": "workflow",
+    "markdown-chat": "markdownChat",
+}
+
+
+class NotionInferenceError(RuntimeError):
+    def __init__(self, message: str, *, status_code: Optional[int] = None,
+                 body_excerpt: str = "") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body_excerpt = body_excerpt
+
+
+# --------------------------------------------------------------------------
+# Pure request builder (no network).
+# --------------------------------------------------------------------------
+def build_inference_request(
+    cred: AccountCredential,
+    transcript_blocks: List[Dict[str, Any]],
+    surface: str,
+    *,
+    thread_id: str,
+    create_thread: bool = True,
+    generate_title: bool = False,
+    trace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Pure builder for the runInferenceTranscript body.
+
+    Envelope ported from the proven notion2api shape (asPatchResponse=True) plus
+    notion_manager's threadParentPointer. The surface (threadType + config.type)
+    comes from the registry, never hardcoded.
+    """
+    body: Dict[str, Any] = {
+        "traceId": trace_id or str(uuid.uuid4()),
+        "spaceId": cred.space_id,
+        "threadId": thread_id,
+        "threadType": surface,
+        "createThread": create_thread,
+        "generateTitle": generate_title,
+        "saveAllThreadOperations": True,
+        "setUnreadState": False,
+        "isPartialTranscript": False,
+        "asPatchResponse": True,
+        "transcript": transcript_blocks,
+        "debugOverrides": {
+            "emitAgentSearchExtractedResults": True,
+            "cachedInferences": {},
+            "annotationInferences": {},
+            "emitInferences": False,
+        },
+    }
+    if create_thread:
+        body["threadParentPointer"] = {
+            "table": "space",
+            "id": cred.space_id,
+            "spaceId": cred.space_id,
+        }
+    return body
+
+
+# --------------------------------------------------------------------------
+# Minimal ndjson aggregation (no network). Phase 4 replaces this with the full
+# streaming parser in notion/stream_parser.py.
+# --------------------------------------------------------------------------
+_FINAL_PRIORITY = {"markdown-chat": 400, "text": 350, "agent-inference": 300, "title": 50}
+
+
+def _value_items_text(value: Any) -> str:
+    if not isinstance(value, list):
+        return ""
+    parts: List[str] = []
+    for item in value:
+        if (isinstance(item, dict)
+                and str(item.get("type", "")).lower() == "text"
+                and isinstance(item.get("content"), str)):
+            parts.append(item["content"])
+    return "".join(parts)
+
+
+def _flatten_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        out: List[str] = []
+        for it in value:
+            if isinstance(it, str):
+                out.append(it)
+            elif isinstance(it, dict):
+                if (str(it.get("type", "")).lower() == "text"
+                        and isinstance(it.get("content"), str)):
+                    out.append(it["content"])
+                elif it.get("value") is not None:
+                    out.append(_flatten_text(it["value"]))
+        return "".join(out)
+    if isinstance(value, dict):
+        for k in ("value", "content", "text"):
+            if k in value:
+                return _flatten_text(value[k])
+    return ""
+
+
+def _patch_text(patch: Dict[str, Any]) -> str:
+    """Extract appended text from one patch op (best-effort, content+thinking)."""
+    op = patch.get("o")
+    v = patch.get("v")
+    if op == "a" and isinstance(v, dict):
+        if isinstance(v.get("value"), list):
+            return _value_items_text(v["value"])
+        if isinstance(v.get("content"), str):
+            return v["content"]
+    elif op == "x" and isinstance(v, str):
+        return v
+    return ""
+
+
+def _recordmap_final_text(data: Dict[str, Any]) -> str:
+    """Pick the best final answer out of a record-map event's thread_message."""
+    rm = data.get("recordMap")
+    if not isinstance(rm, dict):
+        return ""
+    tms = rm.get("thread_message")
+    if not isinstance(tms, dict):
+        return ""
+    best_text = ""
+    best_key = (-1, -1, -1)
+    for _id, md in tms.items():
+        if not isinstance(md, dict):
+            continue
+        ov = md.get("value")
+        if not isinstance(ov, dict):
+            continue
+        iv = ov.get("value")
+        if not isinstance(iv, dict):
+            continue
+        step = iv.get("step")
+        if not isinstance(step, dict):
+            continue
+        st = str(step.get("type", "")).lower()
+        if st == "markdown-chat":
+            text = _flatten_text(step.get("value"))
+        elif st == "agent-inference":
+            text = _value_items_text(step.get("value"))
+        elif st in ("text", "title"):
+            text = step.get("value") if isinstance(step.get("value"), str) else ""
+        else:
+            text = ""
+        text = (text or "").strip()
+        if not text:
+            continue
+        key = (_FINAL_PRIORITY.get(st, 100),
+               _safe_int(ov.get("last_edited_time")),
+               len(text))
+        if key > best_key:
+            best_key = key
+            best_text = text
+    return best_text
+
+
+def _safe_int(v: Any) -> int:
+    try:
+        return int(v)
+    except Exception:
+        return 0
+
+
+def _read_stream_excerpt(resp: Any, limit: int = 800) -> str:
+    """Best-effort read of an error body from a streaming response.
+
+    With stream=True the body isn't buffered, so resp.text is usually EMPTY on a
+    non-200 (this is why the live probe printed 'HTTP 400' with no body). Drain
+    iter_lines() -- the same accessor the success path uses -- to recover the
+    actual upstream error JSON for diagnosis.
+    """
+    parts: List[str] = []
+    try:
+        for ln in resp.iter_lines():
+            if not ln:
+                continue
+            parts.append(
+                ln.decode("utf-8", "ignore") if isinstance(ln, bytes) else str(ln)
+            )
+            if sum(len(p) for p in parts) > limit:
+                break
+    except Exception:
+        pass
+    text = "\n".join(parts).strip() or (getattr(resp, "text", "") or "")
+    return text[:limit]
+
+
+def aggregate_final_text(lines: Iterable[Any]) -> Dict[str, Any]:
+    """Reduce a runInferenceTranscript ndjson stream to one final answer.
+
+    Prefers the trailing record-map's best final step; falls back to the
+    concatenated streamed patch text. Returns {text, events, used_record_map}.
+    """
+    final_recordmap = ""
+    streamed: List[str] = []
+    event_count = 0
+    for line in lines:
+        if not line:
+            continue
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", "ignore")
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except Exception:
+            continue
+        event_count += 1
+        dt = str(data.get("type", "")).lower()
+        if dt == "record-map":
+            t = _recordmap_final_text(data)
+            if t:
+                final_recordmap = t
+        elif dt == "markdown-chat":
+            t = _flatten_text(data.get("value")).strip()
+            if t:
+                final_recordmap = t
+        elif dt == "patch":
+            patches = data.get("v", [])
+            if isinstance(patches, list):
+                for p in patches:
+                    if isinstance(p, dict):
+                        streamed.append(_patch_text(p))
+    text = final_recordmap or "".join(streamed).strip()
+    return {
+        "text": text,
+        "events": event_count,
+        "used_record_map": bool(final_recordmap),
+    }
+
+
+# --------------------------------------------------------------------------
+# Network client.
+# --------------------------------------------------------------------------
 class NotionClient:
-    def __init__(self, *args, **kwargs) -> None:
-        raise NotImplementedError("Phase 3/4")
+    def __init__(self, cred: AccountCredential, registry=_registry) -> None:
+        self.cred = cred
+        self.registry = registry
+
+    def complete(
+        self,
+        *,
+        model: str,
+        messages: List[Any],
+        use_read_only_mode: bool = True,
+        use_web_search: bool = False,
+        generate_title: bool = False,
+        delete_thread: bool = True,
+        surface_override: Optional[str] = None,
+        debug_raw: bool = False,
+        timeout: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Run one non-streaming completion and return the aggregated answer.
+
+        Raises ModelNotFoundError / ModelNotUsableError (from the registry) and
+        NotionInferenceError on upstream failure.
+        """
+        settings = get_settings()
+        record: ModelRecord = self.registry.resolve(self.cred.space_id, model, self.cred)
+        surface = pick_surface(record)  # raises ModelNotUsableError if not callable
+        if surface_override:
+            want = surface_override.strip().lower()
+            reg_key = _SURFACE_THREADTYPE_TO_KEY.get(want)
+            if reg_key is None:
+                raise ValueError(
+                    f"unknown surface override {surface_override!r} "
+                    f"(use 'workflow' or 'markdown-chat')"
+                )
+            if not record.has_surface(reg_key):
+                raise ModelNotUsableError(
+                    f"model {record.id!r} does not expose the {want!r} surface; "
+                    f"present surfaces: "
+                    f"{[s for s in ALL_SURFACES if record.has_surface(s)]}"
+                )
+            # DIAGNOSTIC OVERRIDE: force a specific surface to isolate whether a
+            # 400 comes from that surface's request shape vs. anything else.
+            surface = want
+
+        norm = normalize_messages(messages)
+        thread_id = str(uuid.uuid4())
+        blocks = _transcript.build_full_transcript(
+            self.cred, norm, record.codename, surface,
+            use_read_only_mode=use_read_only_mode, use_web_search=use_web_search,
+        )
+        body = build_inference_request(
+            self.cred, blocks, surface,
+            thread_id=thread_id, create_thread=True, generate_title=generate_title,
+        )
+
+        session = transport.build_session(self.cred, streaming=True)
+        url = transport.NOTION_API_BASE + "/runInferenceTranscript"
+        resp = session.post(url, json=body, stream=True,
+                            timeout=timeout or settings.request_timeout)
+        try:
+            if resp.status_code != 200:
+                excerpt = _read_stream_excerpt(resp)
+                if not excerpt:
+                    # Streamed error bodies are often empty (curl_cffi does not
+                    # buffer them) -- this is why the live probe printed 'HTTP
+                    # 400' with no body. Re-issue the SAME request non-streamed
+                    # purely to recover Notion's actual JSON error message.
+                    excerpt = self._capture_error_body(url, body)
+                raise NotionInferenceError(
+                    f"runInferenceTranscript HTTP {resp.status_code}",
+                    status_code=resp.status_code, body_excerpt=excerpt)
+            raw_lines = [
+                (ln.decode("utf-8", "ignore") if isinstance(ln, bytes) else ln)
+                for ln in resp.iter_lines()
+            ]
+            result = aggregate_final_text(raw_lines)
+            if debug_raw:
+                result["raw_lines"] = raw_lines
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+        deleted = False
+        if delete_thread:
+            deleted = self.delete_thread(thread_id)
+
+        return {
+            "model": record.id,
+            "codename": record.codename,
+            "surface": surface,
+            "thread_id": thread_id,
+            "thread_deleted": deleted,
+            **result,
+        }
+
+    def _capture_error_body(self, url: str, body: Dict[str, Any]) -> str:
+        """Non-streaming re-request of a failed call to recover the error body.
+
+        Only invoked on the error path when the streamed response yielded no
+        body. Best-effort: never raises; returns a short excerpt.
+        """
+        try:
+            session = transport.build_session(self.cred, streaming=False)
+            resp = session.post(url, json=body,
+                                timeout=get_settings().request_timeout)
+            text = getattr(resp, "text", "") or ""
+            try:
+                resp.close()
+            except Exception:
+                pass
+            return text[:1200]
+        except Exception as exc:  # pragma: no cover - diagnostic only
+            return f"(could not capture error body: {exc})"
+
+    def delete_thread(self, thread_id: str) -> bool:
+        """Set the thread's alive=False via saveTransactions (stateless cleanup).
+
+        Ported from notion2api delete_thread. Best-effort: never raises.
+        """
+        body = {
+            "requestId": str(uuid.uuid4()),
+            "transactions": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "spaceId": self.cred.space_id,
+                    "operations": [
+                        {
+                            "pointer": {"table": "thread", "id": thread_id,
+                                        "spaceId": self.cred.space_id},
+                            "command": "update",
+                            "path": [],
+                            "args": {"alive": False},
+                        }
+                    ],
+                }
+            ],
+        }
+        url = transport.NOTION_API_BASE + "/saveTransactions"
+        try:
+            session = transport.build_session(self.cred)
+            resp = session.post(url, json=body, timeout=get_settings().request_timeout)
+            ok = resp.status_code == 200
+            try:
+                resp.close()
+            except Exception:
+                pass
+            return ok
+        except Exception:
+            return False
