@@ -1,0 +1,32 @@
+"""OpenAI-compatible request/response schemas (subset; expanded in later phases)."""
+from __future__ import annotations
+
+from typing import Any, List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: Any = None
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str
+    messages: List[ChatMessage]
+    stream: bool = False
+    temperature: Optional[float] = None
+    # Opt-in stateful reconnect identifiers (client-owned). The proxy stores
+    # NOTHING; if present, it reuses the referenced Notion thread.
+    notion_thread: Optional[dict] = None
+
+
+class ModelCard(BaseModel):
+    id: str
+    object: str = "model"
+    owned_by: str = "notionai2api"
+
+
+class ModelList(BaseModel):
+    object: str = "list"
+    data: List[ModelCard] = Field(default_factory=list)

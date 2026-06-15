@@ -1,0 +1,8 @@
+# notionai2api — runtime dependencies (kept intentionally minimal; NOT a package)
+fastapi>=0.137.0
+uvicorn[standard]>=0.49.0
+pydantic>=2.13.4
+python-dotenv>=1.2.2
+curl-cffi>=0.15.0        # Chrome-impersonating HTTP/TLS transport (replaces cloudscraper)
+httpx>=0.28.1          # async helper where needed
+requests>=2.34.2       # kept for simple sync helpers / tools
