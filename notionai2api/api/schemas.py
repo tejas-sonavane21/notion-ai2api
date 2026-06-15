@@ -24,7 +24,8 @@ class ChatCompletionRequest(BaseModel):
 class ModelCard(BaseModel):
     id: str
     object: str = "model"
-    owned_by: str = "notionai2api"
+    created: int = 0
+    owned_by: str = "notion.ai2api"
 
 
 class ModelList(BaseModel):
