@@ -28,11 +28,17 @@ from ..auth.credentials import AccountCredential
 SURFACE_WORKFLOW = "workflow"
 SURFACE_MARKDOWN_CHAT = "markdown-chat"
 
-# The context "surface" string is NOT the same as the thread type: the Notion
-# web client sends "workflows" for the workflow thread and "ai_module" for
-# markdown-chat. (Confirmed in both donor builders.)
+# The context "surface" string is NOT the same as the thread type (config.type).
+# CORRECTION (verified 2026-06-16 via browser network capture, NOT the donors):
+# the real Notion chat UI sends config.type="workflow" together with
+# context.surface="ai_module". The donor builders used "workflows" here, which
+# was WRONG. Notion only auto-injects the user's persistent instructions page
+# (agent-instruction-state + context_urls auto-load of the instructions page)
+# when context.surface == "ai_module". Sending "workflows" silently disables
+# instruction-page injection -> persona collapse (model self-IDs as "Notion AI").
+# We now send "ai_module" for the workflow thread type to match the chat UI.
 _CONTEXT_SURFACE = {
-    SURFACE_WORKFLOW: "workflows",
+    SURFACE_WORKFLOW: "ai_module",
     SURFACE_MARKDOWN_CHAT: "ai_module",
 }
 
@@ -84,8 +90,9 @@ def build_context_value(
     *,
     timezone: str = DEFAULT_TIMEZONE,
     current_datetime: Optional[str] = None,
+    context_page_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return {
+    value: Dict[str, Any] = {
         "timezone": timezone,
         "userName": cred.user_name or "user",
         "userId": cred.user_id,
@@ -94,8 +101,16 @@ def build_context_value(
         "spaceId": cred.space_id,
         "spaceViewId": cred.space_view_id or "",
         "currentDatetime": current_datetime or _now_iso(),
-        "surface": _CONTEXT_SURFACE.get(surface, "workflows"),
+        "surface": _CONTEXT_SURFACE.get(surface, "ai_module"),
     }
+    # PERSONA LEVER (verified via browser request capture): when context_page_id
+    # points at the account's persistent instructions page AND surface ==
+    # "ai_module", the Notion server resolves it as persistent_instructions_page,
+    # auto-loads it in the context_urls phase, and injects it as the system
+    # persona. Omit the key entirely when unset (default Notion AI behavior).
+    if context_page_id:
+        value["context_page_id"] = context_page_id
+    return value
 
 
 def _config_block(model_codename, surface, *, use_read_only_mode, use_web_search, block_id=None):
@@ -110,12 +125,14 @@ def _config_block(model_codename, surface, *, use_read_only_mode, use_web_search
     }
 
 
-def _context_block(cred, surface, *, timezone, current_datetime, block_id=None):
+def _context_block(cred, surface, *, timezone, current_datetime, block_id=None,
+                   context_page_id=None):
     return {
         "id": block_id or _uuid(),
         "type": "context",
         "value": build_context_value(
             cred, surface, timezone=timezone, current_datetime=current_datetime,
+            context_page_id=context_page_id,
         ),
     }
 
@@ -182,6 +199,7 @@ def build_full_transcript(
     config_id: Optional[str] = None,
     context_id: Optional[str] = None,
     current_datetime: Optional[str] = None,
+    context_page_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Build a complete first-turn transcript: config + context + dialog.
 
@@ -195,7 +213,8 @@ def build_full_transcript(
                       use_read_only_mode=use_read_only_mode,
                       use_web_search=use_web_search, block_id=config_id),
         _context_block(cred, surface, timezone=timezone,
-                       current_datetime=now, block_id=context_id),
+                       current_datetime=now, block_id=context_id,
+                       context_page_id=context_page_id),
     ]
 
     pending_system = ""

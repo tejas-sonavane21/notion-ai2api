@@ -22,7 +22,11 @@ from ..auth.credentials import AccountCredential
 from ..auth.dependency import get_credential
 from ..models.registry import ModelNotFoundError, ModelNotUsableError
 from ..notion import stream_parser as _stream_parser
-from ..notion.client import NotionClient, NotionInferenceError
+from ..notion.client import (
+    NotionClient,
+    NotionInferenceError,
+    SystemPromptWithoutContextPageError,
+)
 from ..translate import notion_to_openai as _t
 from .schemas import ChatCompletionRequest
 
@@ -75,7 +79,7 @@ def _reconnect_event(model: str, thread_id: str, space_id: str) -> Dict[str, Any
 
 def _stream_response(
     client: NotionClient, body: ChatCompletionRequest, info: Dict[str, Any],
-    *, keep_alive: bool, space_id: str,
+    *, keep_alive: bool, space_id: str, include_usage: bool = False,
 ) -> StreamingResponse:
     """Wrap an already-open upstream response as an OpenAI SSE stream.
 
@@ -90,7 +94,8 @@ def _stream_response(
     def gen() -> Generator[str, None, None]:
         try:
             events = _stream_parser.parse_stream(resp.iter_lines())
-            for chunk in _t.stream_openai_chunks(events, model=body.model):
+            for chunk in _t.stream_openai_chunks(
+                events, model=body.model, include_usage=include_usage):
                 yield _sse(chunk)
             if keep_alive:
                 yield _sse(_reconnect_event(body.model, thread_id, space_id))
@@ -127,6 +132,9 @@ def chat_completions(
         return _error_json(status.HTTP_404_NOT_FOUND, str(exc), "model_not_found")
     except ModelNotUsableError as exc:
         return _error_json(status.HTTP_400_BAD_REQUEST, str(exc), "model_not_usable")
+    except SystemPromptWithoutContextPageError as exc:
+        return _error_json(
+            status.HTTP_400_BAD_REQUEST, str(exc), "missing_context_page")
     except NotionInferenceError as exc:
         message = str(exc)
         if getattr(exc, "body_excerpt", ""):
@@ -136,8 +144,11 @@ def chat_completions(
         return _error_json(status.HTTP_400_BAD_REQUEST, str(exc), "bad_request")
 
     if body.stream:
+        include_usage = bool(
+            body.stream_options and body.stream_options.include_usage)
         return _stream_response(
-            client, body, info, keep_alive=keep_alive, space_id=space_id)
+            client, body, info, keep_alive=keep_alive, space_id=space_id,
+            include_usage=include_usage)
 
     # Non-streaming: drain + parse the same upstream response, then aggregate.
     resp = info["resp"]

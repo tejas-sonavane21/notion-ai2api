@@ -78,6 +78,19 @@ def chunk(
     }
 
 
+def _usage_block(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """OpenAI usage{} built from Notion's REAL token counts (verified via capture).
+
+    Notion reports actual input/output token counts in the terminal record-map;
+    we pass them straight through (no tiktoken estimation). Missing counts -> 0.
+    """
+    pt = (usage or {}).get("prompt_tokens")
+    ct = (usage or {}).get("completion_tokens")
+    pt = int(pt) if isinstance(pt, (int, float)) else 0
+    ct = int(ct) if isinstance(ct, (int, float)) else 0
+    return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+
+
 def completion(
     completion_id: str,
     created: int,
@@ -86,6 +99,7 @@ def completion(
     content: str,
     reasoning_content: str = "",
     finish_reason: str = "stop",
+    usage: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build one non-streaming `chat.completion` object."""
     message: Dict[str, Any] = {"role": "assistant", "content": content}
@@ -101,8 +115,8 @@ def completion(
             "message": message,
             "finish_reason": finish_reason,
         }],
-        # We do not estimate tokens (08 §8: tiktoken intentionally not added).
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        # Real token usage from Notion's record-map (passed through, not estimated).
+        "usage": _usage_block(usage),
     }
 
 
@@ -170,6 +184,7 @@ def stream_openai_chunks(
     model: str,
     completion_id: Optional[str] = None,
     created: Optional[int] = None,
+    include_usage: bool = False,
 ) -> Generator[Dict[str, Any], None, None]:
     """Yield `chat.completion.chunk` objects from normalized events.
 
@@ -184,10 +199,17 @@ def stream_openai_chunks(
 
     streamed_content: List[str] = []
     final_text = ""
+    usage_data: Optional[Dict[str, Any]] = None
     seen_think_blocks: set = set()
     think_buf = ""
     for event in events:
         etype = str(event.get("type", ""))
+        if etype == "usage":
+            usage_data = {
+                "prompt_tokens": event.get("prompt_tokens"),
+                "completion_tokens": event.get("completion_tokens"),
+            }
+            continue
         if etype == "thinking":
             text = str(event.get("text", "") or "")
             if not text:
@@ -227,6 +249,19 @@ def stream_openai_chunks(
 
     yield chunk(cid, ts, model, finish_reason="stop")
 
+    # OpenAI convention: when stream_options.include_usage is set, emit a final
+    # chunk with EMPTY choices carrying the usage totals (real Notion counts).
+    # Stock SDKs ignore the empty-choices chunk; usage-aware clients read it.
+    if include_usage:
+        yield {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "created": ts,
+            "model": model,
+            "choices": [],
+            "usage": _usage_block(usage_data),
+        }
+
 
 def collect_completion(
     events: Iterable[Dict[str, Any]],
@@ -246,6 +281,7 @@ def collect_completion(
     streamed_content: List[str] = []
     thinking: List[str] = []
     final_text = ""
+    usage: Optional[Dict[str, Any]] = None
     for event in events:
         etype = str(event.get("type", ""))
         if etype == "thinking":
@@ -260,10 +296,16 @@ def collect_completion(
             t = str(event.get("text", "") or "")
             if t:
                 final_text = t
+        elif etype == "usage":
+            usage = {
+                "prompt_tokens": event.get("prompt_tokens"),
+                "completion_tokens": event.get("completion_tokens"),
+            }
 
     content = final_text or "".join(streamed_content)
     reasoning = _dedupe_thinking("".join(thinking))
-    return completion(cid, ts, model, content=content, reasoning_content=reasoning)
+    return completion(cid, ts, model, content=content,
+                      reasoning_content=reasoning, usage=usage)
 
 
 # Backwards/convenience alias used by the API layer.

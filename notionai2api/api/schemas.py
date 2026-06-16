@@ -11,6 +11,11 @@ class ChatMessage(BaseModel):
     content: Any = None
 
 
+class StreamOptions(BaseModel):
+    # OpenAI: when include_usage is true, the stream appends a final usage chunk.
+    include_usage: bool = False
+
+
 class ChatCompletionRequest(BaseModel):
     model: str
     messages: List[ChatMessage]
@@ -22,6 +27,8 @@ class ChatCompletionRequest(BaseModel):
     # Opt-in stateful reconnect identifiers (client-owned). The proxy stores
     # NOTHING; if present, it reuses the referenced Notion thread.
     notion_thread: Optional[dict] = None
+    # OpenAI stream_options; we honor include_usage to append a usage chunk.
+    stream_options: Optional[StreamOptions] = None
 
 
 class ModelCard(BaseModel):

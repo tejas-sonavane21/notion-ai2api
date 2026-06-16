@@ -531,6 +531,75 @@ def _extract_final_content_from_record_map(data: dict[str, Any]) -> dict[str, An
     }
 
 
+def _extract_usage_from_record_map(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Pull token usage + model context limits out of a record-map event.
+
+    Two authoritative sources in the response (verified via a real capture):
+      * recordMap.thread.<id>.value.value.data.usage_summary -> input_tokens /
+        output_tokens (thread cumulative; for our stateless fresh thread this
+        equals the single turn), and
+      * recordMap.thread_message.<id>.value.value.step -> inputTokens /
+        outputTokens plus the model's static maxContextTokens / maxInputTokens.
+    Prefers usage_summary for the token totals, falls back to the inference step.
+    Returns None when no usage fields are present.
+    """
+    record_map = data.get("recordMap")
+    if not isinstance(record_map, dict):
+        return None
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    max_context_tokens: int | None = None
+    max_input_tokens: int | None = None
+    model_codename: str | None = None
+
+    threads = record_map.get("thread")
+    if isinstance(threads, dict):
+        for _tid, tval in threads.items():
+            try:
+                summary = tval["value"]["value"]["data"]["usage_summary"]
+            except (TypeError, KeyError):
+                continue
+            if isinstance(summary, dict):
+                if isinstance(summary.get("input_tokens"), (int, float)):
+                    prompt_tokens = int(summary["input_tokens"])
+                if isinstance(summary.get("output_tokens"), (int, float)):
+                    completion_tokens = int(summary["output_tokens"])
+
+    msgs = record_map.get("thread_message")
+    if isinstance(msgs, dict):
+        for _mid, mval in msgs.items():
+            try:
+                step = mval["value"]["value"]["step"]
+            except (TypeError, KeyError):
+                continue
+            if not isinstance(step, dict):
+                continue
+            if isinstance(step.get("maxContextTokens"), (int, float)):
+                max_context_tokens = int(step["maxContextTokens"])
+            if isinstance(step.get("maxInputTokens"), (int, float)):
+                max_input_tokens = int(step["maxInputTokens"])
+            if isinstance(step.get("model"), str) and step.get("model"):
+                model_codename = step["model"]
+            if prompt_tokens is None and isinstance(
+                    step.get("inputTokens"), (int, float)):
+                prompt_tokens = int(step["inputTokens"])
+            if completion_tokens is None and isinstance(
+                    step.get("outputTokens"), (int, float)):
+                completion_tokens = int(step["outputTokens"])
+
+    if (prompt_tokens is None and completion_tokens is None
+            and max_context_tokens is None and max_input_tokens is None):
+        return None
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "max_context_tokens": max_context_tokens,
+        "max_input_tokens": max_input_tokens,
+        "model_codename": model_codename,
+    }
+
+
 def _classify_segment_type(effective_type: str) -> str:
     if not effective_type:
         return SEG_CONTENT
@@ -605,6 +674,9 @@ def parse_stream(lines: Iterable[Any]) -> Generator[dict[str, Any], None, None]:
             final_payload = _extract_final_content_from_record_map(data)
             if final_payload and final_payload.get("text"):
                 yield {"type": "final_content", **final_payload}
+            usage_payload = _extract_usage_from_record_map(data)
+            if usage_payload:
+                yield {"type": "usage", **usage_payload}
             continue
 
         if data_type == "markdown-chat":

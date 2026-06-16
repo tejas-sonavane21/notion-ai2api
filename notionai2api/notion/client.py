@@ -52,6 +52,18 @@ class NotionInferenceError(RuntimeError):
         self.body_excerpt = body_excerpt
 
 
+class SystemPromptWithoutContextPageError(ValueError):
+    """A request carried a system prompt but the API key has no `cp=` segment.
+
+    The persona channel works by overwriting the account's instructions page and
+    pointing context.context_page_id at it; with no page id there is nothing to
+    write. Rather than silently dropping the caller's system prompt (or folding
+    it into the user turn and producing a competing persona), we reject the
+    request with a clear contract error. Add `cp=<instructions_page_id>` to the
+    composite API key to enable system-prompt routing.
+    """
+
+
 # --------------------------------------------------------------------------
 # Pure request builder (no network).
 # --------------------------------------------------------------------------
@@ -374,11 +386,42 @@ class NotionClient:
         surface = self._resolve_surface(record, surface_override)
 
         norm = normalize_messages(messages)
+
+        # --- Persona routing (per-key context_page_id) -----------------------
+        # System prompt present -> route the persona through the account's
+        #   instructions page (the key's `cp=`). Phase B overwrites that page with
+        #   the system prompt (chunked saveTransactions) BEFORE this POST, and
+        #   Notion auto-injects it; we do NOT fold the system text into the user
+        #   turn (that would create a competing persona).
+        # No system prompt -> omit context_page_id entirely. This is the
+        #   empirically-proven no-injection path (plain Notion AI behavior) and
+        #   avoids a wasted page write.
+        system_text = "\n".join(
+            m["content"] for m in norm
+            if m.get("role") == "system" and m.get("content")
+        ).strip()
+        context_page_id: Optional[str] = None
+        dialog = norm
+        if system_text:
+            context_page_id = self.cred.context_page_id
+            if not context_page_id:
+                raise SystemPromptWithoutContextPageError(
+                    "a system prompt was provided but this API key carries no "
+                    "context page id; add a 'cp=<instructions_page_id>' segment "
+                    "to the composite key to enable system-prompt routing"
+                )
+            # PHASE B (not yet built): overwrite the instructions page
+            # `context_page_id` with `system_text` here via chunked
+            # saveTransactions, then wait out propagation, BEFORE the POST below.
+            # Until Phase B lands, the page's existing content is what is injected.
+            dialog = [m for m in norm if m.get("role") != "system"]
+
         target = resolve_thread_target(notion_thread)
         thread_id = target["thread_id"]
         blocks = _transcript.build_full_transcript(
-            self.cred, norm, record.codename, surface,
+            self.cred, dialog, record.codename, surface,
             use_read_only_mode=use_read_only_mode, use_web_search=use_web_search,
+            context_page_id=context_page_id,
         )
         body = build_inference_request(
             self.cred, blocks, surface,
@@ -504,6 +547,46 @@ class NotionClient:
                 pass
             if delete_thread:
                 self.delete_thread(thread_id)
+
+    def probe_model_limits(
+        self, model: str, *, timeout: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """One throwaway 'ping?' inference -> the model's static context limits.
+
+        maxContextTokens / maxInputTokens are NOT exposed by getAvailableModels,
+        but Notion echoes them in EVERY inference response record-map (verified
+        via capture). We send the smallest possible prompt, read the limits off
+        the usage event, delete the throwaway thread, and return them. Callers
+        cache the result -- the limits never change for a given model.
+
+        No system prompt is sent, so this never touches any instructions page
+        (context_page_id stays None) and costs nothing beyond a one-token turn.
+        """
+        info = self.start_inference(
+            model=model,
+            messages=[{"role": "user", "content": "ping?"}],
+            timeout=timeout,
+        )
+        resp = info["resp"]
+        thread_id = info["thread_id"]
+        limits: Dict[str, Any] = {
+            "max_context_tokens": None, "max_input_tokens": None,
+        }
+        try:
+            for ev in _stream_parser.parse_stream(resp.iter_lines()):
+                if ev.get("type") != "usage":
+                    continue
+                if ev.get("max_context_tokens") is not None:
+                    limits["max_context_tokens"] = ev["max_context_tokens"]
+                if ev.get("max_input_tokens") is not None:
+                    limits["max_input_tokens"] = ev["max_input_tokens"]
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            self.delete_thread(thread_id)
+        return limits
 
     def _capture_error_body(self, url: str, body: Dict[str, Any]) -> str:
         """Non-streaming re-request of a failed call to recover the error body.
