@@ -33,6 +33,7 @@ from ..models.registry import (
 )
 from ..notion import transport
 from ..translate.openai_to_notion import normalize_messages
+from . import instruction_page as _instruction_page
 from . import stream_parser as _stream_parser
 from . import transcript as _transcript
 
@@ -61,6 +62,18 @@ class SystemPromptWithoutContextPageError(ValueError):
     it into the user turn and producing a competing persona), we reject the
     request with a clear contract error. Add `cp=<instructions_page_id>` to the
     composite API key to enable system-prompt routing.
+    """
+
+
+class SystemPromptWithoutIntegrationTokenError(ValueError):
+    """A request carried a system prompt and a `cp=` page, but no `it=` token.
+
+    Phase B injects the persona by OVERWRITING the context page via the official
+    Notion API, which needs an internal integration token (`ntn_...`). With no
+    `it=` segment there is nothing to authenticate the write, so we reject the
+    request with a clear contract error rather than silently dropping the system
+    prompt. Add `it=<ntn_integration_token>` to the composite API key (and share
+    that integration with the context page) to enable system-prompt routing.
     """
 
 
@@ -410,10 +423,16 @@ class NotionClient:
                     "context page id; add a 'cp=<instructions_page_id>' segment "
                     "to the composite key to enable system-prompt routing"
                 )
-            # PHASE B (not yet built): overwrite the instructions page
-            # `context_page_id` with `system_text` here via chunked
-            # saveTransactions, then wait out propagation, BEFORE the POST below.
-            # Until Phase B lands, the page's existing content is what is injected.
+            if not self.cred.integration_token:
+                raise SystemPromptWithoutIntegrationTokenError(
+                    "a system prompt was provided but this API key carries no "
+                    "integration token; add an 'it=<ntn_integration_token>' "
+                    "segment (and share that integration with the context page) "
+                    "to enable system-prompt routing"
+                )
+            # The system prompt is injected as Notion AI's persona by OVERWRITING
+            # the context page (NOT by folding it into the user turn). Strip the
+            # system messages from the dialog; only user/assistant turns are sent.
             dialog = [m for m in norm if m.get("role") != "system"]
 
         target = resolve_thread_target(notion_thread)
@@ -430,24 +449,47 @@ class NotionClient:
             generate_title=generate_title,
         )
 
-        session = transport.build_session(self.cred, streaming=True)
-        url = transport.NOTION_API_BASE + "/runInferenceTranscript"
-        resp = session.post(url, json=body, stream=True,
-                            timeout=timeout or settings.request_timeout)
-        if resp.status_code != 200:
-            excerpt = _read_stream_excerpt(resp)
-            if not excerpt:
-                # Streamed error bodies are often empty (curl_cffi does not
-                # buffer them) -- re-issue the SAME request non-streamed purely
-                # to recover Notion's actual JSON error message.
-                excerpt = self._capture_error_body(url, body)
-            try:
-                resp.close()
-            except Exception:
-                pass
-            raise NotionInferenceError(
-                f"runInferenceTranscript HTTP {resp.status_code}",
-                status_code=resp.status_code, body_excerpt=excerpt)
+        # PERSONA WRITE + INFERENCE, serialized per context page.
+        # One shared instruction page per account means we must hold a
+        # process-local per-page lock across the page overwrite AND the upstream
+        # POST: this stops a concurrent request from overwriting the page with a
+        # different system prompt before Notion ingests this one. The lock is
+        # released as soon as the POST returns (the streamed body is consumed by
+        # the caller, outside the lock). No-system requests take no lock and
+        # never write.
+        lock = (_instruction_page.page_lock(context_page_id)
+                if (system_text and context_page_id) else None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if system_text and context_page_id:
+                # Overwrite the context page with the system prompt BEFORE the
+                # POST so Notion auto-injects the fresh persona. Relies on the
+                # official API's 200 OK (no read-back, by design).
+                _instruction_page.overwrite_page(
+                    self.cred.integration_token, context_page_id, system_text)
+
+            session = transport.build_session(self.cred, streaming=True)
+            url = transport.NOTION_API_BASE + "/runInferenceTranscript"
+            resp = session.post(url, json=body, stream=True,
+                                timeout=timeout or settings.request_timeout)
+            if resp.status_code != 200:
+                excerpt = _read_stream_excerpt(resp)
+                if not excerpt:
+                    # Streamed error bodies are often empty (curl_cffi does not
+                    # buffer them) -- re-issue the SAME request non-streamed
+                    # purely to recover Notion's actual JSON error message.
+                    excerpt = self._capture_error_body(url, body)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise NotionInferenceError(
+                    f"runInferenceTranscript HTTP {resp.status_code}",
+                    status_code=resp.status_code, body_excerpt=excerpt)
+        finally:
+            if lock is not None:
+                lock.release()
         return {"resp": resp, "thread_id": thread_id,
                 "surface": surface, "record": record,
                 "reused": target["reused"],

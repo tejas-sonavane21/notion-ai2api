@@ -26,7 +26,9 @@ from ..notion.client import (
     NotionClient,
     NotionInferenceError,
     SystemPromptWithoutContextPageError,
+    SystemPromptWithoutIntegrationTokenError,
 )
+from ..notion.instruction_page import InstructionPageWriteError
 from ..translate import notion_to_openai as _t
 from .schemas import ChatCompletionRequest
 
@@ -135,6 +137,15 @@ def chat_completions(
     except SystemPromptWithoutContextPageError as exc:
         return _error_json(
             status.HTTP_400_BAD_REQUEST, str(exc), "missing_context_page")
+    except SystemPromptWithoutIntegrationTokenError as exc:
+        return _error_json(
+            status.HTTP_400_BAD_REQUEST, str(exc), "missing_integration_token")
+    except InstructionPageWriteError as exc:
+        message = str(exc)
+        if getattr(exc, "body_excerpt", ""):
+            message = f"{message} :: {exc.body_excerpt}"
+        return _error_json(
+            status.HTTP_502_BAD_GATEWAY, message, "instruction_page_write_failed")
     except NotionInferenceError as exc:
         message = str(exc)
         if getattr(exc, "body_excerpt", ""):

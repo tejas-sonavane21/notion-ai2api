@@ -1,13 +1,12 @@
 """Translate OpenAI ChatCompletion requests -> Notion inference inputs.
 
-Two responsibilities:
-  * normalize OpenAI messages (content may be a plain string OR a list of
-    content "parts") into simple {role, content:str} dicts;
-  * provide a single combined-input string (system + body folded together) for
-    the simplest one-shot call.
+Single responsibility: normalize OpenAI messages (content may be a plain string
+OR a list of content "parts") into simple {role, content:str} dicts.
 
-The transcript builder (notion/transcript.py) consumes the normalized list and
-folds system messages into the first user turn.
+System messages are NEVER folded into the user turn. A system prompt has its own
+redirect: the inference client (client.start_inference) routes it through the
+account's instructions page (the persona lever), so the transcript builder only
+ever receives user/assistant turns.
 
 PURE: stdlib only, unit-testable without network or FastAPI.
 """
@@ -54,27 +53,3 @@ def normalize_messages(messages: List[Any]) -> List[Dict[str, str]]:
             continue
         out.append({"role": str(role).lower(), "content": _content_to_text(content)})
     return out
-
-
-def messages_to_combined_input(messages: List[Any]) -> str:
-    """Fold system + all messages into a single prompt string (lite mode)."""
-    norm = normalize_messages(messages)
-    system = "\n".join(m["content"] for m in norm if m["role"] == "system" and m["content"])
-    body_parts: List[str] = []
-    for m in norm:
-        if m["role"] == "system" or not m["content"]:
-            continue
-        if m["role"] == "assistant":
-            body_parts.append(f"[assistant]: {m['content']}")
-        else:
-            body_parts.append(m["content"])
-    body = "\n\n".join(body_parts)
-    if system:
-        return (f"[System Instructions: {system}]\n\n{body}"
-                if body else f"[System Instructions: {system}]")
-    return body
-
-
-def messages_to_notion_input(messages: List[Any]) -> str:
-    """Back-compat alias used by earlier skeleton callers."""
-    return messages_to_combined_input(messages)

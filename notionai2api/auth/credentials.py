@@ -5,11 +5,14 @@ a pipe-delimited composite key. The first three fields are REQUIRED and
 positional; everything after them is an optional, **order-independent** labeled
 segment of the form `<label>=<value>`:
 
-    token_v2|space_id|user_id[|cp=<page_id>|sv=<space_view_id>|un=<name>|ue=<email>]
+    token_v2|space_id|user_id[|cp=<page_id>|it=<ntn_token>|sv=<space_view_id>|un=<name>|ue=<email>]
 
 Labels:
     cp = context_page_id  (the account's persistent "AI Instructions" page;
                            normalized to dashed UUID form on parse)
+    it = integration_token (Notion internal integration token `ntn_...`; used to
+                           overwrite the context page via the official API when a
+                           request carries a system prompt)
     sv = space_view_id
     un = user_name
     ue = user_email
@@ -47,6 +50,7 @@ TOKEN_PREFIXES = ("v02:", "v03:")
 _LABEL_RE = re.compile(r"^([a-z]{2})=(.*)$", re.DOTALL)
 _LABEL_TO_FIELD = {
     "cp": "context_page_id",
+    "it": "integration_token",
     "sv": "space_view_id",
     "un": "user_name",
     "ue": "user_email",
@@ -72,6 +76,12 @@ class AccountCredential:
     # segment -- in which case a request that includes a system prompt is
     # rejected upstream (clean contract), and system-less requests are unaffected.
     context_page_id: Optional[str] = None
+    # The account's Notion internal integration token (`ntn_...`), carried in the
+    # key as `it=`. Used ONLY to overwrite the context page via the official API
+    # when a request includes a system prompt (Phase B persona injection). None
+    # when the key has no `it=` segment -> a system-prompt request is rejected
+    # upstream with a clear contract error; system-less requests are unaffected.
+    integration_token: Optional[str] = None
 
 
 def _looks_labeled(segment: str) -> bool:
@@ -160,6 +170,7 @@ def parse_composite_key(raw: str) -> AccountCredential:
         user_name=fields.get("user_name"),
         user_email=fields.get("user_email"),
         context_page_id=context_page_id,
+        integration_token=fields.get("integration_token"),
     )
 
 
@@ -173,10 +184,11 @@ def format_composite_key(cred: AccountCredential) -> str:
     """
     head = [cred.token_v2, cred.space_id, cred.user_id]
 
-    if cred.context_page_id:
+    if cred.context_page_id or cred.integration_token:
         tail: List[str] = []
         for field in (
-            "context_page_id", "space_view_id", "user_name", "user_email",
+            "context_page_id", "integration_token",
+            "space_view_id", "user_name", "user_email",
         ):
             value = getattr(cred, field)
             if value:
