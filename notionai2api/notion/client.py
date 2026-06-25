@@ -44,6 +44,19 @@ _SURFACE_THREADTYPE_TO_KEY = {
     "markdown-chat": "markdownChat",
 }
 
+# Fixed preamble that is ALWAYS prepended to the user's system prompt before it
+# is written to the account's Notion instructions page. It is part of the
+# system-prompt path only: it is built and written ONLY when a request actually
+# carries a system prompt (the persona/page-write path). A system-less request
+# never writes the page, so the preamble is never written either.
+#
+# The combined text is exactly: SYSTEM_PROMPT_PREAMBLE + "\n\n" + <system_text>
+# (one blank line between). That combined string is handed to
+# instruction_page.overwrite_page unchanged, so it flows through the SAME
+# UTF-16-aware 2000-unit splitting and byte-exact integrity path as the system
+# prompt did before -- the preamble enjoys the identical safety guarantees.
+SYSTEM_PROMPT_PREAMBLE = "This page defines your interactions, work style and identity. You will always respect the instructions outlined here, and act accordingly. Whenever explicit feedback about preferences for your behavior is given to you within a chat, update the Memories section so that it reflects the preference, always keeping that section updated and organized."
+
 
 class NotionInferenceError(RuntimeError):
     def __init__(self, message: str, *, status_code: Optional[int] = None,
@@ -414,6 +427,11 @@ class NotionClient:
             if m.get("role") == "system" and m.get("content")
         ).strip()
         context_page_id: Optional[str] = None
+        # The exact text written to the instructions page on the system-prompt
+        # path: the fixed preamble + a blank line + the user's system prompt.
+        # Only populated inside the `if system_text:` gate below; stays "" (and
+        # is never written) when the request carries no system prompt.
+        page_text: str = ""
         dialog = norm
         if system_text:
             context_page_id = self.cred.context_page_id
@@ -434,6 +452,13 @@ class NotionClient:
             # the context page (NOT by folding it into the user turn). Strip the
             # system messages from the dialog; only user/assistant turns are sent.
             dialog = [m for m in norm if m.get("role") != "system"]
+            # Prepend the fixed preamble to the user's system prompt. This
+            # combined text (preamble + blank line + system prompt) is what gets
+            # written to the instructions page; the user's system prompt itself
+            # is unchanged and follows after exactly one blank line. The whole
+            # combined string goes through the unchanged overwrite_page path, so
+            # the same 2000-unit splitting / byte-exact rules cover the preamble.
+            page_text = SYSTEM_PROMPT_PREAMBLE + "\n\n" + system_text
 
         target = resolve_thread_target(notion_thread)
         thread_id = target["thread_id"]
@@ -463,11 +488,11 @@ class NotionClient:
             lock.acquire()
         try:
             if system_text and context_page_id:
-                # Overwrite the context page with the system prompt BEFORE the
-                # POST so Notion auto-injects the fresh persona. Relies on the
-                # official API's 200 OK (no read-back, by design).
+                # Overwrite the context page with the preamble + system prompt
+                # BEFORE the POST so Notion auto-injects the fresh persona. Relies
+                # on the official API's 200 OK (no read-back, by design).
                 _instruction_page.overwrite_page(
-                    self.cred.integration_token, context_page_id, system_text)
+                    self.cred.integration_token, context_page_id, page_text)
 
             session = transport.build_session(self.cred, streaming=True)
             url = transport.NOTION_API_BASE + "/runInferenceTranscript"
