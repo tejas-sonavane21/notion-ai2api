@@ -5,7 +5,11 @@ accounts.json
 *.key
 secrets/
 !.env.example
-
+​
+# local key store (keystore.py SQLite DB — contains live token_v2 session keys)
+keys/
+*.db
+​
 # python
 __pycache__/
 *.py[cod]
@@ -17,19 +21,19 @@ venv/
 .env/
 env/
 .pytest_cache/
-
+​
 # logs / runtime
 logs/
 *.log
 response/
 debug_*.log
-
+​
 # IDE / OS
 .vscode/
 .idea/
 *.swp
 .DS_Store
-
+​
 # AI dev notes (never commit internal notes)
 AI-note/
 CLAUDE.md
@@ -37,10 +41,10 @@ GEMINI.md
 CODEX.md
 ref/
 *.md.bak
-
+​
 # isolation: never commit reference repos
 /external/
-
+​
 # Temp/backup
 *.bak
 *.backup
