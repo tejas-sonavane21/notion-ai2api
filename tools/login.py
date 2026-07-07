@@ -56,7 +56,9 @@ import requests
 
 # Make the notionai2api package importable whether run as `python tools/login.py`
 # or `python -m tools.login` from the project root.
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+_TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+_PROJECT_ROOT = _TOOLS_DIR.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
 from notionai2api.auth.credentials import (  # noqa: E402
     AccountCredential,
     TOKEN_PREFIXES,
@@ -117,6 +119,55 @@ def _extraction_json(chosen: "Candidate", integration_token: Optional[str] = Non
         "integration_token": integration_token or "",
         "context_page_id": context_page_id or "",
     }, indent=2)
+
+
+def _save_to_keystore(chosen: "Candidate", integration_token: Optional[str],
+                      context_page_id: Optional[str], db_name: str) -> bool:
+    """Store the extracted key straight into keys.db by TRIGGERING build_key.py
+    exactly as a manual ``build_key.py --json <file> --save`` run would.
+
+    build_key.py stays the single source of truth for key formatting, round-trip
+    validation, and the keystore write. We hand it the same extraction JSON we'd
+    otherwise save to disk -- via a TEMP file that is always deleted afterward
+    (it holds live secrets), whether the store succeeds or fails.
+
+    Runs build_key.py non-interactively (stdin = DEVNULL) so it never re-prompts
+    for skipped it=/cp= fields; missing optionals simply stay unset.
+
+    Returns True only if the key was stored; False (with a warning) otherwise, so
+    the caller can fall back to writing a normal JSON file.
+    """
+    tmp_path: Optional[pathlib.Path] = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="notion_acct_", suffix=".json")
+        tmp_path = pathlib.Path(tmp)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_extraction_json(chosen, integration_token, context_page_id))
+        cmd = [sys.executable, str(_TOOLS_DIR / "build_key.py"),
+               "--json", str(tmp_path), "--save", "--name", db_name]
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True)
+        if proc.stdout:
+            print(proc.stdout.rstrip())
+        if proc.returncode != 0:
+            if proc.stderr:
+                print(proc.stderr.rstrip(), file=sys.stderr)
+            print(f"\nWARNING: could not store the key in keys.db "
+                  f"(build_key.py exit {proc.returncode}). "
+                  f"Falling back to writing a JSON file.", file=sys.stderr)
+            return False
+        return True
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"\nWARNING: key-store step failed ({exc}). "
+              f"Falling back to writing a JSON file.", file=sys.stderr)
+        return False
+    finally:
+        # The temp JSON held live secrets (token_v2, it=) -- always remove it.
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _safe_filename(name: str) -> str:
@@ -500,6 +551,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "(default: current directory)")
     parser.add_argument("--no-save-json", action="store_true",
                         help="do not write the extracted account JSON to a file")
+    parser.add_argument("--save-db", action="store_true",
+                        help="store the extracted key straight into keys.db (by "
+                             "triggering build_key.py); on success NO JSON file "
+                             "is written (the temp one is deleted)")
+    parser.add_argument("--db-name",
+                        help="account name to store under in keys.db "
+                             "(default: the extracted user_name)")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     print("=" * 60)
@@ -553,9 +611,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"\nERROR: {exc}")
         return 1
 
+    # Preferred path: store the key straight into keys.db via build_key.py. On
+    # success no JSON file is written (the temp one used to feed build_key.py is
+    # deleted). On failure we fall back to writing a JSON file below.
+    saved_to_db = False
+    if args.save_db:
+        db_name = args.db_name or chosen.user_name or chosen.user_id
+        saved_to_db = _save_to_keystore(
+            chosen, integration_token, context_page_id, db_name)
+
     # Auto-save the extracted account JSON to a file named after user_name, so it
     # can be passed straight to build_key.py (python tools/build_key.py --json X).
-    if not args.no_save_json:
+    if not saved_to_db and not args.no_save_json:
         if args.out:
             out_path = pathlib.Path(args.out).expanduser()
         else:
